@@ -5,7 +5,7 @@ rebank — rebuild FMOD Studio .bank (FEV) files into named samples and an edita
 Banks do not store sample names. Names are rebuilt through the chain
   strings.bank (GUID -> path) -> EVTB (event) -> track -> WAIT/MUIT (instrument)
   -> WAIB (waveform) -> WAV (sample index) -> FSB5 sound_N
-and samples are laid out as <event path>/<index>_<name>.wav.
+and samples are laid out under their event path with the source, FSB number and index in the filename.
 
 Usage:
   rebank BANK.bank [options]         unwrap one bank (or: python rebank.py ...)
@@ -22,6 +22,7 @@ Options:
   --rename-dir DIR       folder with pre-extracted sound_N.wav (repeat per FSB: [0], [1], ...)
   --fsb-dir DIR          folder with cut-out .fsb files (saved as <out>/fsb/N.fsb)
   --fspro                generate an FMOD Studio project (<out>/fspro/<bank>.fspro)
+  --allow-partial-fspro  skip unrecoverable events/samples with a report (requires --fspro)
   --game DIR             fill events missing or left empty in your bank from the game's sound dir
   --game-wav DIR         pre-extracted vanilla sound_N.wav folders (alternative to decoding)
   --diff DIR             report: compare against the game's sound dir
@@ -40,8 +41,10 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import uuid
 import wave
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from xml.sax.saxutils import escape as _xml_escape
 
@@ -318,13 +321,7 @@ def link_samples(events, waits, muits, wavs, evis=()):
         if not tg or tg == b'\x00' * 16:
             continue
         tg2ev[tg] = out2ev.get(tg) or master2ev.get(tg)
-    wg2wav = {}
-    seen = defaultdict(int)
-    for w in wavs:
-        # when index k repeats, the second WAV row refers to the next FSB
-        # container (FMOD serialization order)
-        seen[w['index']] += 1
-        wg2wav[w['guid']] = (seen[w['index']] - 1, w)
+    wg2wav = waveform_locations(wavs)
     ig2w = {w['ig']: w for w in waits}
     sample_events = defaultdict(set)
     for w in waits:
@@ -346,35 +343,112 @@ def link_samples(events, waits, muits, wavs, evis=()):
     return sample_events, tg2ev, wg2wav
 
 
-def instrument_keys(item, waits, muits, wg2rec, audio_map, prefix='v'):
+def waveform_locations(wavs):
+    """Best-effort FSB assignment: repeated indices advance in serialization order."""
+    seen = defaultdict(int)
+    locations = {}
+    for w in wavs:
+        index = w['index']
+        locations[w['guid']] = (seen[index], w)
+        seen[index] += 1
+    return locations
+
+
+def sample_key(rec, source='v'):
+    """Identity scoped to the one input bank and one optional reference bank for this run."""
+    return (source, rec[0], rec[1]['index'])
+
+
+def sample_filename(key, extension='wav', label=''):
+    source, fsb, index = key
+    return '%03d_%s_fsb%03d%s.%s' % (index, {'v': 'input', 'g': 'reference'}[source], fsb, label, extension)
+
+
+def resolve_sample(waveform, wg2rec, audio_map, source, missing):
+    rec = wg2rec.get(waveform)
+    if rec is None:
+        if missing is not None:
+            missing.add('unresolved waveform %s' % guid_str(waveform))
+        return None
+    key = sample_key(rec, source)
+    if key not in audio_map or not os.path.isfile(audio_map[key]):
+        if missing is not None:
+            missing.add('missing audio %s' % sample_filename(key))
+        return None
+    return key
+
+
+def instrument_keys(item, waits, muits, wg2rec, audio_map, prefix='v', missing=None):
     """Instrument GUID from PMLB.items -> ('S'|'M', [keys]) or None: WAIT.ig -> ('S', sample),
     MUIT (by MUIB guid or tg) -> ('M', samples of its playlist). Only keys present in audio_map."""
     ig2w = {w['ig']: w for w in waits}
+
     def key(w):
-        rec = wg2rec.get(w['wg']) if w else None
-        return (prefix, rec[0], rec[1]['index']) if rec and (prefix, rec[0], rec[1]['index']) in audio_map else None
+        if not w:
+            if missing is not None:
+                missing.add('unresolved playlist instrument %s' % guid_str(item))
+            return None
+        return resolve_sample(w['wg'], wg2rec, audio_map, prefix, missing)
     w = ig2w.get(item)
     if w:
         k = key(w)
         return ('S', [k]) if k else None
     for m in muits:
         if item in (m.get('guid'), m['tg']):
-            ks = [k for it in m['items'] if (k := key(ig2w.get(it)))]
+            ks = []
+            for it in m['items']:
+                w = ig2w.get(it)
+                if w:
+                    k = key(w)
+                    if k:
+                        ks.append(k)
+                elif missing is not None:
+                    missing.add('unresolved playlist instrument %s' % guid_str(it))
             return ('M', ks) if ks else None
+    if missing is not None:
+        missing.add('unsupported or unresolved sheet instrument %s' % guid_str(item))
     return None
 
 
-def sheet_mods(ev_slots, pml, params, waits, muits, wg2rec, audio_map, prefix='v'):
+def sheet_mods(ev_slots, pml, params, waits, muits, wg2rec, audio_map, prefix='v', missing=None):
     """PMLB parameter sheets of every EVTB[0x5D] slot of an event.
     -> [(paramGuid, (name, min, max), [[mod, ...], ...])]: one ParameterProxy per
     parameter, one module list per PMLB, one module per instrument, bank order."""
     merged = {}
     for slot in ev_slots:
         for pg, its in pml.get(slot, []):
-            mods = [mod for it in its if (mod := instrument_keys(it, waits, muits, wg2rec, audio_map, prefix))]
+            mods = [mod for it in its
+                    if (mod := instrument_keys(it, waits, muits, wg2rec, audio_map, prefix, missing))]
             if mods:
                 merged.setdefault(pg, []).append(mods)
     return [(pg, params.get(pg, (guid_str(pg), 0.0, 1.0, 0.0))[:3], groups) for pg, groups in merged.items()]
+
+
+def collect_modules(eg, waits, muits, tg2ev, owners, wg2rec, audio_map, prefix, missing):
+    def belongs(tg):
+        ev = tg2ev.get(tg)
+        return owners.get(ev, ev) == eg
+
+    mods = []
+    for w in waits:
+        if belongs(w['tg']) and (key := resolve_sample(w['wg'], wg2rec, audio_map, prefix, missing)):
+            mods.append(('S', [key]))
+    ig2w = {w['ig']: w for w in waits}
+    for m in muits:
+        if not belongs(m['tg']):
+            continue
+        keys = []
+        for it in m['items']:
+            w = ig2w.get(it)
+            if w:
+                key = resolve_sample(w['wg'], wg2rec, audio_map, prefix, missing)
+                if key:
+                    keys.append(key)
+            else:
+                missing.add('unresolved playlist instrument %s' % guid_str(it))
+        if keys:
+            mods.append(('M', keys))
+    return mods
 
 
 # ------------------------------------------------------------------ renaming
@@ -424,21 +498,106 @@ def _xml(model, *objs):
 
 
 def wav_facts(path):
-    """(kHz, channels, seconds) of a wav file; (44.1, 2, 0.0) on error."""
-    try:
-        with wave.open(path, 'rb') as wf:
-            return wf.getframerate() / 1000.0, wf.getnchannels(), \
-                wf.getnframes() / float(wf.getframerate())
-    except Exception:
-        return 44.1, 2, 0.0
+    """(kHz, channels, seconds) for nonempty PCM; do not emit broken audio metadata."""
+    with wave.open(path, 'rb') as wf:
+        frames, rate, channels = wf.getnframes(), wf.getframerate(), wf.getnchannels()
+        if not frames or not wf.readframes(1):
+            raise ValueError('empty PCM WAV: %s' % path)
+        return rate / 1000.0, channels, frames / float(rate)
+
+
+def plan_fspro(events, strings, waits, muits, tg2ev, wg2rec, audio_map,
+               vanilla_fill=None, vanilla_events=None, evis=(), bank_obj=None):
+    """Resolve the event graph without touching the destination."""
+    owners = event_owners(events, evis)
+    planned, issues = [], []
+    for eg in events:
+        path = strings.get(eg)
+        if not path:
+            if eg not in owners:
+                issues.append('%s: no path in strings bank' % guid_str(eg))
+            continue
+        if not path.startswith('event:/'):
+            continue
+        missing = set()
+        backfill = (vanilla_fill or {}).get(eg)
+        if backfill:
+            mods, sheets, missing = backfill
+        else:
+            mods = collect_modules(eg, waits, muits, tg2ev, owners, wg2rec, audio_map, 'v', missing)
+            sheets = sheet_mods(bank_obj.ev_slots.get(eg, []), bank_obj.pml, bank_obj.params,
+                                waits, muits, wg2rec, audio_map, missing=missing) if bank_obj else []
+        planned.append((eg, path, mods, sheets, missing))
+    planned.extend(vanilla_events or ())
+
+    ready = []
+    used_paths, used_ids = set(), set()
+    for eg, path, mods, sheets, missing in sorted(planned, key=lambda event: event[1]):
+        if path in used_paths or eg in used_ids:
+            raise ValueError('duplicate event path or GUID: %s' % path)
+        used_paths.add(path)
+        used_ids.add(eg)
+        issues.extend('%s: %s' % (path, problem) for problem in sorted(missing))
+        if mods or sheets:
+            ready.append((eg, path, mods, sheets))
+        else:
+            issues.append('%s: skipped event without recoverable audio' % path)
+    return ready, issues
+
+
+def require_new_project(path):
+    if os.path.lexists(path):
+        raise ValueError('project destination already exists: %s; choose a fresh --out directory' % path)
+
+
+def validate_project_links(out_dir):
+    """Validate the generated XML relation graph and concrete AudioFile paths."""
+    ids, links = set(), set()
+    for dirpath, _, files in os.walk(os.path.join(out_dir, 'Metadata')):
+        for name in files:
+            for obj in ET.parse(os.path.join(dirpath, name)).getroot():
+                oid = obj.attrib['id']
+                if oid in ids:
+                    raise ValueError('duplicate generated Studio object %s' % oid)
+                ids.add(oid)
+                links.update(d.text for d in obj.findall('./relationship/destination'))
+                if obj.get('class') == 'AudioFile':
+                    path = obj.findtext("./property[@name='assetPath']/value")
+                    if not path or not os.path.isfile(os.path.join(out_dir, 'Assets', path)):
+                        raise ValueError('Studio AudioFile has no copied asset: %s' % path)
+    if links - ids:
+        raise ValueError('generated Studio metadata contains unresolved object references')
 
 
 def generate_fspro(out_dir, bank_name, events, strings, waits, muits, tg2ev,
                   wg2rec, audio_map, vanilla_fill=None, vanilla_events=None, evis=(), bank_obj=None,
-                  model='Studio.02.02.00'):
+                  model='Studio.02.02.00', allow_partial=False):
+    """Publish a validated project to a new directory, never overlay an existing project."""
+    require_new_project(out_dir)
+    plans, issues = plan_fspro(events, strings, waits, muits, tg2ev, wg2rec, audio_map,
+                               vanilla_fill, vanilla_events, evis, bank_obj)
+    if not plans or (issues and not allow_partial):
+        reason = 'no events with recoverable audio' if not plans else 'incomplete project (use --allow-partial-fspro to inspect recoverable audio)'
+        summary = '; '.join(issues[:6])
+        more = '; %d more' % (len(issues) - 6) if len(issues) > 6 else ''
+        raise ValueError(reason + (': ' + summary + more if summary else '; check the event strings and input WAVs'))
+    parent = os.path.dirname(os.path.abspath(out_dir))
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.rebank-', dir=parent) as tmp:
+        stage = os.path.join(tmp, 'project')
+        info = _write_fspro(stage, bank_name, plans, audio_map, model)
+        validate_project_links(stage)
+        if issues:
+            _write_text(os.path.join(stage, 'REBANK-PARTIAL.txt'), '\n'.join(issues) + '\n')
+        require_new_project(out_dir)
+        os.rename(stage, out_dir)
+    return {**info, 'fspro': os.path.join(out_dir, bank_name + '.fspro'), 'issues': issues}
+
+
+def _write_fspro(out_dir, bank_name, plans, audio_map, model):
     """FMOD Studio project: events with the original GUIDs and paths from strings,
     SingleSound/MultiSound instruments, AudioFile + Assets for the wavs.
-    audio_map: (fsb, index) -> path of the already extracted wav."""
+    audio_map: (source, fsb, index) -> path of the already extracted audio."""
     meta = os.path.join(out_dir, 'Metadata')
     for d in ('Asset', 'AudioFile', 'Bank', 'BankFolder', 'EffectPresetFolder',
               'EncodingSetting', 'Event', 'EventFolder', 'Group',
@@ -534,7 +693,8 @@ def generate_fspro(out_dir, bank_name, events, strings, waits, muits, tg2ev,
     def sound_guid(epath, key, audio_map):
         if key not in audio_guids:
             ag = W()
-            rel_path = epath.replace('event:/', '') + '/%03d.wav' % key[2]
+            folders, label = event_rel_dir(epath)
+            rel_path = '/'.join([*folders, label, sample_filename(key)])
             ensure_asset_dir(os.path.dirname(rel_path))
             dst = os.path.join(out_dir, 'Assets', *rel_path.split('/'))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -550,7 +710,10 @@ def generate_fspro(out_dir, bank_name, events, strings, waits, muits, tg2ev,
                                 '-c:a', 'pcm_s16le', dst], check=True)
             else:
                 shutil.copy2(src, dst)
-            hz, ch, dur = wav_facts(dst)
+            try:
+                hz, ch, dur = wav_facts(dst)
+            except (wave.Error, EOFError) as exc:
+                raise ValueError('not a supported PCM WAV: %s' % src) from exc
             _write_text(os.path.join(meta, 'AudioFile', ag + '.xml'), _xml(model,
                 _xml_obj('AudioFile', ag,
                          _prop('assetPath', rel_path) + _prop('frequencyInKHz', '%.7f' % hz) +
@@ -602,10 +765,6 @@ def generate_fspro(out_dir, bank_name, events, strings, waits, muits, tg2ev,
                 sounds_xml += _xml_obj('MultiSound', mg, _rel('sounds', *gdests))
                 multi_groups.append(mg)
         params_rel = ''
-        if sheets is None and bank_obj:
-            # EVTB[0x5D] slots -> PMLB(owner): (param, items); see sheet_mods.
-            sheets = sheet_mods(bank_obj.ev_slots.get(eg, []), bank_obj.pml, bank_obj.params,
-                                waits, muits, wg2rec, audio_map)
         proxies = []
         proxy_xml = ''
         for pg, (pname, pmin, pmax), grps in (sheets or []):
@@ -703,51 +862,10 @@ def generate_fspro(out_dir, bank_name, events, strings, waits, muits, tg2ev,
             proxy_xml + group_xml + sounds_xml))
         counter['events'] += 1
 
-    ev_owner = event_owners(events, evis)
+    for eg, epath, mods, sheets in plans:
+        emit_event(eg, epath, mods, audio_map, sheets=sheets)
 
-    def collect(eg, waits, muits, tg2ev, wg2rec, audio_map):
-        """-> [mod] of event eg in instrument order: WAIT -> ('S', [key]),
-        MUIT -> ('M', [keys of its playlist])."""
-        def key(w):
-            rec = wg2rec.get(w['wg'])
-            return ('v', rec[0], rec[1]['index']) if rec and ('v', rec[0], rec[1]['index']) in audio_map else None
-        mods = []
-        for w in waits:
-            if ev_owner.get(tg2ev.get(w['tg']), tg2ev.get(w['tg'])) != eg:
-                continue
-            k = key(w)
-            if k:
-                mods.append(('S', [k]))
-        for m in muits:
-            if ev_owner.get(tg2ev.get(m['tg']), tg2ev.get(m['tg'])) != eg:
-                continue
-            grp = []
-            for it in m['items']:
-                w = next((x for x in waits if x['ig'] == it), None)
-                k = key(w) if w else None
-                if k:
-                    grp.append(k)
-            if grp:
-                mods.append(('M', grp))
-        return mods
-
-    # snapshots (snapshot:/…), buses and banks share the EVTS section with events;
-    # they are not playable events and must not become Event objects
-    for eg, epath in sorted(((e, strings[e]) for e in events
-                             if e in strings and strings[e].startswith('event:/')), key=lambda kv: kv[1]):
-        s = collect(eg, waits, muits, tg2ev, wg2rec, audio_map)
-        sheets = None
-        if (vanilla_fill or {}).get(eg):
-            # the event is empty in the mod bank: sound and parameter sheets
-            # come from vanilla
-            s, sheets = vanilla_fill[eg]
-        emit_event(eg, epath, s, audio_map, sheets=sheets)
-    for ge, gp, s, sheets in (vanilla_events or []):
-        emit_event(ge, gp, s, audio_map, sheets=sheets or None)
-
-    return {'fspro': os.path.join(out_dir, bank_name + '.fspro'),
-            'events': counter['events'], 'audiofiles': counter['audiofiles'],
-            'events_without_name': len(events) - counter['events']}
+    return counter
 
 
 def _configure_vorbis_dlls():
@@ -787,17 +905,11 @@ def _configure_vorbis_dlls():
 
 
 def merge_split_wavs(wavs, awavs):
-    """Merge WAV descriptors from a metadata .bank and its paired .assets.bank by GUID."""
-    merged = [dict(w) for w in wavs]
-    by_guid = {w['guid']: w for w in merged}
-    for w in awavs:
-        if w['guid'] in by_guid:
-            by_guid[w['guid']]['index'] = w['index']
-        else:
-            item = dict(w)
-            merged.append(item)
-            by_guid[item['guid']] = item
-    return merged
+    """Keep the assets bank's WAV order, which describes its FSBs, and keep metadata-only rows."""
+    meta = {w['guid']: w for w in wavs}
+    asset_guids = {w['guid'] for w in awavs}
+    return [{**meta.get(w['guid'], w), 'index': w['index']} for w in awavs] + [
+        dict(w) for w in wavs if w['guid'] not in asset_guids]
 
 
 def decode_game_fsbs(assets_path, out_root, prefix='g', subdir='_game_audio'):
@@ -1120,6 +1232,33 @@ def required_banks_from_blk(text):
             'required': req, 'optional': opt}
 
 
+def check_assets_pair(meta, assets_path):
+    """Prove reference resolution, not binary origin or in-game playability."""
+    if not os.path.isfile(assets_path):
+        return 'missing %s' % os.path.basename(assets_path)
+    m_bank, _, waits, _, wavs, _ = meta
+    a_bank, _, _, _, awavs, fsbs = parse_bank(assets_path)
+    if m_bank.fmt_version != a_bank.fmt_version:
+        return 'metadata and asset bank format versions differ'
+    # WAIT includes direct, playlist and sheet instruments. Also test WAV rows even
+    # where this parser does not understand the instrument that leads to the row.
+    used = {w['wg'] for w in waits} | {w['guid'] for w in wavs}
+    if not used or not awavs or not fsbs:
+        return 'pair unverified: no waveform references, descriptors, or sample containers to compare'
+    indices = waveform_locations(awavs)
+    if len(indices) != len(awavs):
+        return 'pair unverified: duplicate asset waveform GUIDs'
+    unresolved = []
+    for guid in sorted(used):
+        rec = indices.get(guid)
+        if not rec or rec[0] >= len(fsbs) or rec[1]['index'] >= fsbs[rec[0]]['num']:
+            unresolved.append(guid_str(guid))
+    if unresolved:
+        return 'pair unverified: %d unresolved waveform reference(s): %s' % (
+            len(unresolved), ', '.join(unresolved[:5]))
+    return None
+
+
 def check_mod(mod_dir, game_dir, studio_blk=None):
     """Check the built mod banks against the game: bank names, event names and their
     bank membership must not change (Gaijin rules), and the mod must be complete
@@ -1127,43 +1266,64 @@ def check_mod(mod_dir, game_dir, studio_blk=None):
 
     studio_blk: text of config/sound_studio.blk (unpacked from aces.vromfs.bin).
     With it every non-optional bank of banks/presets/master must be present in
-    mod_dir; without it the game sound folder is used: each shipped .bank whose
-    pair <name>.assets.bank exists must come with that pair."""
+    mod_dir. With or without BLK, every replaced split bank has to provide
+    both verifiable halves. Reference resolution does not verify playback."""
     strings_path = os.path.join(game_dir, 'masterbank.strings.bank')
-    if not os.path.exists(strings_path):
+    if not os.path.isfile(strings_path):
         return False, 'masterbank.strings.bank not found in %s' % game_dir
-    strings = parse_strings_bank(strings_path)
+    try:
+        strings = parse_strings_bank(strings_path)
+        mod_strings_path = os.path.join(mod_dir, 'masterbank.strings.bank')
+        mod_strings = parse_strings_bank(mod_strings_path) if os.path.isfile(mod_strings_path) else strings
+    except Exception as e:  # noqa: BLE001
+        return False, 'strings bank unreadable (%s)' % e
     problems = []
     warnings = []
-    banks = sorted(p for p in os.listdir(mod_dir) if p.endswith('.bank') and not p.endswith('.assets.bank'))
+    banks = sorted(p for p in os.listdir(mod_dir)
+                   if p.endswith('.bank') and not p.endswith(('.assets.bank', '.strings.bank')))
     if not banks:
         return False, 'no .bank files in %s' % mod_dir
-    if studio_blk:
+    if studio_blk is not None:
         req = required_banks_from_blk(studio_blk)
+        if not req['required']:
+            problems.append('no required bank names resolved from --studio-blk')
         missing = [n + req['extension'] for n in req['required']
-                   if not os.path.exists(os.path.join(mod_dir, n + req['extension']))]
+                   if not os.path.isfile(os.path.join(mod_dir, n + req['extension']))]
         if missing:
             problems.append('%d required bank(s) missing: the game switches the whole mod off '
                             '("Sound.MOD disabled: modded bank is missing") until all of them are '
                             'present: %s' % (len(missing), ', '.join(missing[:8])
                                              + (' ...' if len(missing) > 8 else '')))
+    for name in sorted(p for p in os.listdir(mod_dir) if p.endswith('.assets.bank')):
+        if name[:-12] + '.bank' not in banks:
+            problems.append('%s: orphaned assets half (missing metadata bank)' % name)
     for name in banks:
         ref = os.path.join(game_dir, name)
         if not os.path.exists(ref):
             problems.append('%s: bank does not exist in the game — the game will ignore it' % name)
             continue
-        if not studio_blk and os.path.exists(os.path.join(game_dir, name[:-5] + '.assets.bank')) \
-                and not os.path.exists(os.path.join(mod_dir, name[:-5] + '.assets.bank')):
-            warnings.append('%s: the game ships %s.assets.bank; the mod has only the metadata half — '
-                            'vanilla samples are used' % (name, name[:-5]))
+        assets_name = name[:-5] + '.assets.bank'
+        assets = os.path.join(mod_dir, assets_name)
         try:
-            _, mine, _, _, _, _ = parse_bank(os.path.join(mod_dir, name))
-            _, theirs, _, _, _, _ = parse_bank(ref)
+            meta = parse_bank(os.path.join(mod_dir, name))
+            my_bank, mine, _, _, _, _ = meta
+            ref_bank, theirs, _, _, _, _ = parse_bank(ref)
+            if os.path.isfile(os.path.join(game_dir, assets_name)) or os.path.lexists(assets):
+                problem = check_assets_pair(meta, assets)
+                if problem:
+                    problems.append('%s: %s' % (name, problem))
+                else:
+                    warnings.append('%s: split references resolve; origin and playback not verified' % name)
         except Exception as e:  # noqa: BLE001
             problems.append('%s: unreadable (%s)' % (name, e))
             continue
         # EVTS also carries snapshots and other non-event entries; only event:/ paths count
-        mine_paths = {strings[e] for e in mine if e in strings and strings[e].startswith('event:/')}
+        unresolved = (set(mine) - set(mod_strings)) - set(event_owners(mine, my_bank.evis))
+        ref_unresolved = (set(theirs) - set(strings)) - set(event_owners(theirs, ref_bank.evis))
+        if unresolved or ref_unresolved:
+            problems.append('%s: event identity unverified (%d mod and %d reference GUID(s) without strings)' %
+                            (name, len(unresolved), len(ref_unresolved)))
+        mine_paths = {mod_strings[e] for e in mine if e in mod_strings and mod_strings[e].startswith('event:/')}
         their_paths = {strings[e] for e in theirs if e in strings and strings[e].startswith('event:/')}
         lost = their_paths - mine_paths
         extra = mine_paths - their_paths
@@ -1265,6 +1425,71 @@ def _workflow_command(cmd, argv):
     catalog(a.game_dir, out_path, a.csv, split_dir=split_dir)
     return 0
 
+
+def audio_inputs(dirs, prefix):
+    """Use exactly one file per FSB/index; prefer PCM WAV when both extensions exist."""
+    out = {}
+    for fsb_index, directory in enumerate(dirs):
+        if not os.path.isdir(directory):
+            print('!! no folder', directory)
+            continue
+        for name in sorted(os.listdir(directory)):
+            match = re.fullmatch(r'sound_(\d+)\.(wav|ogg)', name, re.I)
+            if not match:
+                continue
+            path = os.path.join(directory, name)
+            if not os.path.isfile(path):
+                continue
+            key = (prefix, fsb_index, int(match[1]))
+            previous = out.get(key)
+            if previous is None or (match[2].lower() == 'wav' and not previous.lower().endswith('.wav')):
+                out[key] = path
+    return out
+
+
+def reference_audio(args, audio_map, temp, events, strings, _bank, waits, muits, tg2ev):
+    """Backfill only empty or absent events; never disguise missing mod samples."""
+    fills, additions = {}, []
+    gbank = os.path.join(args.game, os.path.basename(args.bank))
+    if not os.path.isfile(gbank):
+        print('!! reference metadata bank not found:', gbank)
+        return fills, additions
+    gstrings = parse_strings_bank(os.path.join(args.game, 'masterbank.strings.bank'))
+    gb, gevents, gwaits, gmuits, gwavs, gfsbs = parse_bank(gbank)
+    gassets = os.path.splitext(gbank)[0] + '.assets.bank'
+    source = gbank
+    if os.path.isfile(gassets):
+        _, _, _, _, gawavs, gfsbs = parse_bank(gassets)
+        gwavs = merge_split_wavs(gwavs, gawavs)
+        source = gassets
+    _, gtg2ev, gwg2 = link_samples(gevents, gwaits, gmuits, gwavs, gb.evis)
+    by_path = {strings[e]: e for e in events if strings.get(e, '').startswith('event:/')}
+    local_owner = event_owners(events, _bank.evis)
+    filled = {local_owner.get(tg2ev.get(w['tg']), tg2ev.get(w['tg'])) for w in [*waits, *muits]}
+    filled |= set(_bank.ev_slots)
+    g_audio = audio_inputs(args.game_wav, 'g')
+    if not g_audio and gfsbs:
+        g_audio = decode_game_fsbs(source, temp)
+    audio_map.update(g_audio)
+    owners = event_owners(gevents, gb.evis)
+    for guid in gevents:
+        path = gstrings.get(guid)
+        if not path or not path.startswith('event:/'):
+            continue
+        local = guid if guid in events else by_path.get(path)
+        if local in filled:
+            continue
+        missing = set()
+        mods = collect_modules(guid, gwaits, gmuits, gtg2ev, owners, gwg2, g_audio, 'g', missing)
+        sheets = sheet_mods(gb.ev_slots.get(guid, []), gb.pml, gb.params, gwaits, gmuits,
+                            gwg2, g_audio, prefix='g', missing=missing)
+        if local is not None:
+            fills[local] = (mods, sheets, missing)
+        else:
+            additions.append((guid, path, mods, sheets, missing))
+    print('reference backfill: %d event candidates' % (len(fills) + len(additions)))
+    return fills, additions
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] in ('init', 'check', 'catalog'):
         return _workflow_command(sys.argv[1], sys.argv[2:])
@@ -1287,6 +1512,8 @@ def main():
     ap.add_argument('--fsb-dir', help='folder with cut-out .fsb files (saved as <out>/fsb/N.fsb)')
     ap.add_argument('--fspro', action='store_true',
                     help='generate an FMOD Studio project (<out>/fspro/<bank>.fspro)')
+    ap.add_argument('--allow-partial-fspro', action='store_true',
+                    help='write recoverable events only, with an explicit omission report (requires --fspro)')
     ap.add_argument('--diff', metavar='GAME_SOUND_DIR',
                     help='report: compare against the game\'s sound dir')
     ap.add_argument('--game', metavar='GAME_SOUND_DIR',
@@ -1296,6 +1523,8 @@ def main():
     ap.add_argument('--apply', action='store_true',
                     help='copy/rename --rename-dir wavs into the event tree (otherwise prints plan only)')
     args = ap.parse_args()
+    if args.allow_partial_fspro and not args.fspro:
+        ap.error('--allow-partial-fspro requires --fspro')
     bank_path = args.bank
     strings_path = args.strings or os.path.join(
         os.path.dirname(os.path.abspath(bank_path)), 'masterbank.strings.bank')
@@ -1324,112 +1553,30 @@ def main():
     named = sum(1 for v in sample_events.values() if v)
     print('samples referenced: %d, named: %d' % (len(sample_events), named))
 
-    # sample map for --fspro: ('v', fsb, index) -> source wav; backfill from the game: ('g', fsb, index)
-    audio_map = {}
-    vanilla_fill = {}    # mod event guid -> (mods, sheets) taken from the game bank
-    vanilla_events = []  # game events absent from the mod bank: emitted as they are
     out_root = args.out or (os.path.splitext(bank_path)[0] + '_unwrapped')
+    inputs = audio_inputs(args.rename_dir, 'v')
     if args.fspro:
-        for d_idx, d in enumerate(args.rename_dir):
-            if not os.path.isdir(d):
-                print('!! no folder', d)
-                continue
-            for f in os.listdir(d):
-                m = re.match(r'sound_(\d+)\.(wav|ogg)$', f, re.I)
-                if m:
-                    audio_map.setdefault(('v', d_idx, int(m.group(1))), os.path.join(d, f))
-        if not audio_map and fsbs:
-            audio_map = decode_game_fsbs(args.assets or bank_path, out_root, prefix='v', subdir='_audio')
-        if not audio_map and fsbs:
-            # no wavs of our own (Fmod Bank Tools was not run) — decode them ourselves
-            audio_map = decode_game_fsbs(args.assets or bank_path, out_root)
-            audio_map = {('v', k[1], k[2]): v for k, v in audio_map.items()}
-        if args.game:
-            gbank = os.path.join(args.game, os.path.basename(bank_path))
-            gassets = os.path.splitext(gbank)[0] + '.assets.bank'
-            if os.path.exists(gbank) and os.path.exists(gassets):
-                gstrings = parse_strings_bank(os.path.join(args.game, 'masterbank.strings.bank'))
-                gbank_obj, gevents, gwaits, gmuits, gwavs, _ = parse_bank(gbank)
-                _, _, _, _, gawavs, _ = parse_bank(gassets)
-                gwg2 = {}
-                seen = defaultdict(int)
-                gw = merge_split_wavs(gwavs, gawavs)
-                for wrec in gw:
-                    seen[wrec['index']] += 1
-                    gwg2[wrec['guid']] = (seen[wrec['index']] - 1, wrec)
-                _, gtg2ev, _ = link_samples(gevents, gwaits, gmuits, gw, gbank_obj.evis)
-                # A mod event without instruments and without parameter sheets is an
-                # untouched placeholder: take its sound from vanilla (vanilla_fill by the
-                # mod event GUID). Events missing from the mod are emitted from vanilla
-                # as they are (vanilla_events). A mod event is recognised by GUID or by
-                # path (_by_path): an event recreated by the author carries a new GUID.
-                _by_path = {strings[e]: e for e in events if strings.get(e, '').startswith('event:/')}
-                _ev_owner = event_owners(events, getattr(bank, 'evis', ()))
-                _tgs = [w['tg'] for w in waits] + [m['tg'] for m in muits]
-                _filled = {_ev_owner.get(tg2ev.get(t), tg2ev.get(t)) for t in _tgs}
-                _filled |= set(getattr(bank, 'ev_slots', {}))
-                _filled.discard(None)
-                n_wav = 0
-                # vanilla wav/ogg: --game-wav folders (one per FSB of the assets bank);
-                # if empty — decode through python-fsb5 (+libogg/libvorbis from pyogg)
-                g_audio = {}
-                for d_idx, d in enumerate(args.game_wav or []):
-                    if not os.path.isdir(d):
-                        continue
-                    for f in os.listdir(d):
-                        m = re.match(r'sound_(\d+)\.(wav|ogg)$', f)
-                        if m:
-                            g_audio.setdefault(('g', d_idx, int(m.group(1))), os.path.join(d, f))
-                if not g_audio:
-                    g_audio = decode_game_fsbs(gassets, out_root)
-                van_dir = os.path.join(out_root, '_from_vanilla')
-                ev_owner = event_owners(gevents, gbank_obj.evis)   # inner -> outer named
-                for ge, gp in ((e, gstrings.get(e)) for e in gevents):
-                    if not gp or not gp.startswith('event:/'):
-                        continue  # no name
-                    # the same event is recognised by GUID or by path: the mod author may
-                    # have recreated the event (new GUID, same path) — Studio rejects a
-                    # second copy with the same path at Build ("duplicate paths")
-                    local = ge if ge in events else _by_path.get(gp)
-                    if local is not None and local in _filled:
-                        continue  # present in the mod with sound
-                    # direct instruments + instruments of nested (unnamed) events
-                    targets = [ge]
-                    for inner, outer in ev_owner.items():
-                        if outer == ge:
-                            targets.append(inner)
-                    mods = []
-                    for tgt in targets:
-                        for w in gwaits:
-                            if gtg2ev.get(w['tg']) == tgt and (rec := gwg2.get(w['wg'])) and \
-                                    ('g', rec[0], rec[1]['index']) in g_audio:
-                                mods.append(('S', [('g', rec[0], rec[1]['index'])]))
-                        for mrec in gmuits:
-                            if gtg2ev.get(mrec['tg']) != tgt:
-                                continue
-                            grp = [('g', rec[0], rec[1]['index']) for it in mrec['items']
-                                   if (w := next((x for x in gwaits if x['ig'] == it), None))
-                                   and (rec := gwg2.get(w['wg'])) and ('g', rec[0], rec[1]['index']) in g_audio]
-                            if grp:
-                                mods.append(('M', grp))
-                    sheets = sheet_mods(gbank_obj.ev_slots.get(ge, []), gbank_obj.pml, gbank_obj.params,
-                                        gwaits, gmuits, gwg2, g_audio, prefix='g')
-                    if local is not None:
-                        vanilla_fill[local] = (mods, sheets)   # empty mod event — fill it
-                    else:
-                        vanilla_events.append((ge, gp, mods, sheets))  # absent from the mod — emit
-                    for key in [k for _kind, ks in mods for k in ks] + \
-                            [k for _pg, _pm, groups in sheets for grp in groups for _kd, ks in grp for k in ks]:
-                        if key not in g_audio:
-                            continue
-                        src = g_audio[key]
-                        rel = gp.replace('event:/', '') + '/%03d_vanilla.wav' % key[2]
-                        dst = os.path.join(van_dir, *rel.split('/'))
-                        os.makedirs(os.path.dirname(dst), exist_ok=True)
-                        shutil.copy2(src, dst)
-                        audio_map[('g', key[1], key[2])] = dst
-                        n_wav += 1
-                print('vanilla backfill: %d events, %d wav' % (len(vanilla_fill) + len(vanilla_events), n_wav))
+        fspro_dir = os.path.join(out_root, 'fspro')
+        try:
+            require_new_project(fspro_dir)
+            with tempfile.TemporaryDirectory(prefix='rebank-audio-') as temp:
+                audio_map = dict(inputs)
+                if not audio_map and fsbs:
+                    audio_map = decode_game_fsbs(args.assets or bank_path, temp, prefix='v')
+                fills, additions = reference_audio(
+                    args, audio_map, temp, events, strings, bank, waits, muits, tg2ev
+                ) if args.game else ({}, [])
+                info = generate_fspro(fspro_dir, bank.name.replace('.assets', '') or 'project',
+                                      events, strings, waits, muits, tg2ev, wg2rec, audio_map,
+                                      vanilla_fill=fills, vanilla_events=additions, evis=bank.evis,
+                                      bank_obj=bank, allow_partial=args.allow_partial_fspro)
+        except (ValueError, OSError, struct.error, subprocess.SubprocessError, ET.ParseError) as exc:
+            print('!! fspro not written: %s' % exc, file=sys.stderr)
+            return 1
+        if info['issues']:
+            print('!! partial fspro: %d omission(s); see %s' %
+                  (len(info['issues']), os.path.join(fspro_dir, 'REBANK-PARTIAL.txt')), file=sys.stderr)
+        print('fspro: %(fspro)s (events=%(events)d, audiofiles=%(audiofiles)d)' % info)
     os.makedirs(out_root, exist_ok=True)
 
     # CSV report
@@ -1468,54 +1615,32 @@ def main():
                 ff.write(fsb_data[fb['offset']:fb['offset'] + fb['size']])
             print('fsb:', dst)
 
-    # Lay sound_N.wav out along the event tree
+    # Lay sound_N.wav out along the event tree, without reassigning FSB numbers.
     if args.rename_dir:
         copied = planned = skipped = 0
-        for d_idx, d in enumerate(args.rename_dir):
-            if not os.path.isdir(d):
-                print('!! no folder', d)
+        for key, src in sorted(inputs.items()):
+            evs = sample_events.get(key[1:])
+            if not evs:
+                skipped += 1
                 continue
-            for f in os.listdir(d):
-                m = re.match(r'sound_(\d+)\.(wav|ogg)$', f, re.I)
-                if not m:
-                    continue
-                idx = int(m.group(1))
-                ext = m.group(2).lower()
-                evs = sample_events.get((d_idx, idx)) or sample_events.get((0, idx))
-                if not evs:
-                    skipped += 1
-                    continue
-                primary = sorted(strings.get(e, guid_str(e)) for e in evs)[0]
-                if primary.startswith('event:/'):
-                    parts, leaf = event_rel_dir(primary)
-                else:
-                    # GUID event without a name in strings -> quarantine
-                    parts, leaf = ['_unmatched'], primary
-                sub = os.path.join(out_root, *parts) if parts else out_root
-                dst = os.path.join(sub, '%03d_%s.%s' % (idx, leaf, ext))
+            primary = sorted(strings.get(e, guid_str(e)) for e in evs)[0]
+            if primary.startswith('event:/'):
+                parts, leaf = event_rel_dir(primary)
+            else:
+                parts, leaf = ['_unmatched'], primary
+            sub = os.path.join(out_root, *parts)
+            dst = os.path.join(sub, sample_filename(key, os.path.splitext(src)[1][1:].lower(), '_' + leaf))
+            if args.apply:
                 os.makedirs(sub, exist_ok=True)
-                src = os.path.join(d, f)
-                if args.apply:
-                    shutil.copy2(src, dst)
-                    copied += 1
-                else:
-                    print('plan: %s -> %s' % (src, os.path.relpath(dst, out_root)))
-                    planned += 1
+                shutil.copy2(src, dst)
+                copied += 1
+            else:
+                print('plan: %s -> %s' % (src, os.path.relpath(dst, out_root)))
+                planned += 1
         if args.apply:
             print('copied: %d files (skipped %d)' % (copied, skipped))
         else:
             print('plan: %d files (skipped %d; pass --apply to copy)' % (planned, skipped))
-
-    # FMOD Studio project
-    if args.fspro:
-        fspro_dir = os.path.join(out_root, 'fspro')
-        info = generate_fspro(fspro_dir, bank.name.replace('.assets', '') or 'project',
-                              events, strings, waits, muits, tg2ev, wg2rec, audio_map,
-                              vanilla_fill=vanilla_fill, vanilla_events=vanilla_events,
-                              evis=getattr(bank, 'evis', ()),
-                              bank_obj=bank)
-        print('fspro: %(fspro)s (events=%(events)d, audiofiles=%(audiofiles)d, '
-              'events_without_name=%(events_without_name)d)' % info)
 
     # Diff against the current game version
     if args.diff:

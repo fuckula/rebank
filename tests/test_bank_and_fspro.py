@@ -82,7 +82,8 @@ def _build_strings_bank(entries):
     return b'RIFF' + struct.pack('<I', 4 + len(proj)) + b'FEV ' + proj
 
 
-def _build_fev_bank(fmt_version=0x8E, events=(), waits=(), muits=(), wavs=(), evis=(), params=(), pmls=()):
+def _build_fev_bank(fmt_version=0x8E, events=(), waits=(), muits=(), wavs=(), evis=(), params=(), pmls=(),
+                    fsb_counts=()):
     fmt = _chunk(b'FMT ', struct.pack('<II', fmt_version, 0))
     evts = _list_chunk(b'EVTS', *[_list_chunk(b'EVNT', _chunk(b'EVTB', b)) for b in events])
     wais = _list_chunk(b'WAIS', *[
@@ -116,7 +117,16 @@ def _build_fev_bank(fmt_version=0x8E, events=(), waits=(), muits=(), wavs=(), ev
         for owner, pg, items in pmls
     ])
     proj = _list_chunk(b'PROJ', evts, wais, muis, wavc, evic, prmc, pmlc)
-    return b'RIFF' + struct.pack('<I', 4 + len(fmt) + len(proj)) + b'FEV ' + fmt + proj
+    if not fsb_counts:
+        return b'RIFF' + struct.pack('<I', 4 + len(fmt) + len(proj)) + b'FEV ' + fmt + proj
+    # Header-only container descriptors for check; deliberately never decoded.
+    prefix_len = 12 + len(fmt) + len(proj) + (8 + 4 + 8 * len(fsb_counts))
+    fsbs = [b'FSB5' + struct.pack('<6I', 1, n, 0, 0, 0, 0) for n in fsb_counts]
+    sndh = b'\0' * 4 + b''.join(struct.pack('<II', prefix_len + 8 + i * len(f), len(f))
+                               for i, f in enumerate(fsbs))
+    proj = _list_chunk(b'PROJ', evts, wais, muis, wavc, evic, prmc, pmlc, _chunk(b'SNDH', sndh))
+    audio = _chunk(b'SND ', b''.join(fsbs))
+    return b'RIFF' + struct.pack('<I', 4 + len(fmt) + len(proj) + len(audio)) + b'FEV ' + fmt + proj + audio
 
 
 def _g(n):
