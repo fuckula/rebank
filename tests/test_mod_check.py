@@ -1,43 +1,30 @@
-"""Unit tests for the sound-mod completeness check.
+"""Built-mod completeness checks with real parsing of synthetic bank descriptors."""
 
-Run:  python -m unittest tests.test_mod_check
-No game assets required — fixtures are synthetic.
-"""
 import os
-import struct
+import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import rebank as U  # noqa: E402
-
-
-def minimal_bank(name, event_guid):
-    """Smallest parseable bank: FMT + one event + STDT with the event path."""
-    fmt = b'FMT ' + struct.pack('<I', 8) + struct.pack('<HHI', 0x8E, 0, 0)
-    evt = b'EVT ' + struct.pack('<I', 16) + event_guid
-    stdt = b'STDT' + struct.pack('<I', 4) + struct.pack('<I', 1)
-    proj = b'LIST' + struct.pack('<I', 4 + 8 + len(fmt) + 8 + len(evt) + 8 + len(stdt)) + b'PROJ' \
-        + b'BNKI' + struct.pack('<I', 0) + fmt + evt + stdt
-    return b'RIFF' + struct.pack('<I', 4 + len(proj)) + b'FBNK' + proj
-
+import rebank as U
+from tests.test_bank_and_fspro import _build_fev_bank, _build_strings_bank, _evtb, _g
 
 BLK = '''maxChannels:i = 256
 masterBanks {
-\tname:t = "masterbank"
-\tname:t = "masterbank.strings"
+    name:t = "masterbank"
+    name:t = "masterbank.strings"
 }
 banks {
-\tfolder:t = "sound"
-\textension:t = ".bank"
-\tpresets {
-\t\tmaster {
-\t\t\tmasterbank.strings { async:b = false }
-\t\t\taircraft_gui { async:b = true }
-\t\t\tdialogs { async:b = true optional:b = true }
-\t\t}
-\t}
+    folder:t = "sound"
+    extension:t = ".bank"
+    presets {
+        master {
+            masterbank.strings { async:b = false }
+            aircraft_gui { async:b = true }
+            dialogs { async:b = true optional:b = true }
+        }
+    }
 }
 '''
 
@@ -51,62 +38,86 @@ class SoundStudioBlk(unittest.TestCase):
         self.assertEqual(req['optional'], ['dialogs'])
 
 
-def _write_bytes(path, data):
-    with open(path, 'wb') as f:
-        f.write(data)
-
-
 class CheckMod(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.game = os.path.join(self.tmp.name, 'sound')
-        self.mod = os.path.join(self.tmp.name, 'mod')
-        os.makedirs(self.game)
-        os.makedirs(self.mod)
-        g = b'\x11' * 16
-        for name in ('masterbank.strings', 'masterbank', 'aircraft_gui', 'aircraft_gui.assets', 'dialogs'):
-            _write_bytes(os.path.join(self.game, name + '.bank'), b'bank:' + name.encode())
-        _write_bytes(os.path.join(self.mod, 'aircraft_gui.bank'), b'bank:aircraft_gui')
-        # the bank parsers are covered by tests.test_primitives; here they return the same event for every file
-        self._orig = (U.parse_strings_bank, U.parse_bank)
-        U.parse_strings_bank = lambda path: {g: 'event:/aircraft/gui/test'}
-        U.parse_bank = lambda path: (None, {g: None}, [], [], [], [])
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.game = self.root / 'sound'
+        self.mod = self.root / 'mod'
+        self.game.mkdir()
+        self.mod.mkdir()
+        self.guid, self.bus, self.inst, self.wav = (_g(x) for x in range(1, 5))
+        self.strings = _build_strings_bank([(self.guid, 'event:/test/ambient'), (_g(8), 'snapshot:/test')])
+        self.regular = _build_fev_bank(events=[_evtb(self.guid, self.bus, _g(7))],
+                                       waits=[(self.inst, self.wav, self.bus)], wavs=[(self.wav, 0)])
+        self.pair = _build_fev_bank(wavs=[(self.wav, 0)], fsb_counts=(1,))
+        (self.game / 'masterbank.strings.bank').write_bytes(self.strings)
+        (self.game / 'aircraft_gui.bank').write_bytes(self.regular)
+        (self.game / 'aircraft_gui.assets.bank').write_bytes(self.pair)
+        (self.mod / 'aircraft_gui.bank').write_bytes(self.regular)
 
-    def tearDown(self):
-        U.parse_strings_bank, U.parse_bank = self._orig
-        self.tmp.cleanup()
-
-    def test_without_blk_only_names_are_checked(self):
-        ok, report = U.check_mod(self.mod, self.game)
+    def test_full_set_passes_with_reference_resolution_not_origin_claim(self):
+        (self.mod / 'masterbank.strings.bank').write_bytes(self.strings)
+        (self.mod / 'aircraft_gui.assets.bank').write_bytes(self.pair)
+        ok, report = U.check_mod(self.mod, self.game, studio_blk=BLK)
         self.assertTrue(ok, report)
+        self.assertIn('split references resolve; origin and playback not verified', report)
+        self.assertNotIn('dialogs', report)
 
     def test_missing_required_bank_is_a_problem(self):
         ok, report = U.check_mod(self.mod, self.game, studio_blk=BLK)
         self.assertFalse(ok)
         self.assertIn('masterbank.strings.bank', report)
-        self.assertIn('switches the whole mod off', report)
-        self.assertNotIn('dialogs', report)  # optional banks are not required
+        self.assertIn('aircraft_gui.assets.bank', report)
+        self.assertNotIn('dialogs', report)
 
-    def test_full_set_passes(self):
-        for name in ('masterbank.strings', 'masterbank', 'aircraft_gui.assets'):
-            _write_bytes(os.path.join(self.mod, name + '.bank'), b'bank:' + name.encode())
-        ok, report = U.check_mod(self.mod, self.game, studio_blk=BLK)
-        self.assertTrue(ok, report)
+    def test_missing_assets_pair_is_not_ok_without_blk(self):
+        ok, report = U.check_mod(self.mod, self.game)
+        self.assertFalse(ok)
+        self.assertIn('missing aircraft_gui.assets.bank', report)
 
-    def test_non_event_entries_in_evts_are_not_reported(self):
-        # the vanilla EVTS chunk also carries snapshots; they are not events and must not count as lost
-        U.parse_strings_bank = lambda path: {b'\x11' * 16: 'event:/aircraft/gui/test', b'\x22' * 16: 'snapshot:/alarms'}
-        U.parse_bank = lambda path: (None, {b'\x11' * 16: None} if 'mod' in path else {b'\x11' * 16: None, b'\x22' * 16: None}, [], [], [], [])
+    def test_check_cli_rejects_missing_assets_with_all_blk_names_present(self):
+        (self.mod / 'masterbank.strings.bank').write_bytes(self.strings)
+        path = self.root / 'studio.blk'
+        path.write_text(BLK, encoding='utf-8')
+        run = subprocess.run([sys.executable, '-B', U.__file__, 'check', os.fspath(self.mod),
+                              '--game', os.fspath(self.game), '--studio-blk', os.fspath(path)],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn('missing aircraft_gui.assets.bank', run.stdout)
+
+    def test_same_filename_with_wrong_guid_or_out_of_range_index_fails(self):
+        for wav, index in ((_g(10), 0), (self.wav, 1)):
+            with self.subTest(wav=wav, index=index):
+                (self.mod / 'aircraft_gui.assets.bank').write_bytes(
+                    _build_fev_bank(wavs=[(wav, index)], fsb_counts=(1,)))
+                ok, report = U.check_mod(self.mod, self.game)
+                self.assertFalse(ok)
+                self.assertIn('unresolved waveform reference', report)
+
+    def test_no_pair_evidence_is_not_ok(self):
+        (self.mod / 'aircraft_gui.assets.bank').write_bytes(_build_fev_bank())
+        ok, report = U.check_mod(self.mod, self.game)
+        self.assertFalse(ok)
+        self.assertIn('pair unverified', report)
+
+    def test_non_event_snapshot_is_not_reported(self):
+        (self.mod / 'aircraft_gui.assets.bank').write_bytes(self.pair)
+        (self.game / 'aircraft_gui.bank').write_bytes(
+            _build_fev_bank(events=[_evtb(self.guid, self.bus, _g(7)), _evtb(_g(8), _g(9), _g(10))]))
         ok, report = U.check_mod(self.mod, self.game)
         self.assertTrue(ok, report)
         self.assertNotIn('snapshot', report)
 
-    def test_assets_pair_is_checked_without_blk(self):
-        # aircraft_gui has an .assets.bank in the game, but the mod ships the metadata half only
-        _write_bytes(os.path.join(self.game, 'extra.bank'), b'bank:extra')
+    def test_unresolved_event_is_not_ok_even_with_matching_pair(self):
+        (self.mod / 'aircraft_gui.assets.bank').write_bytes(self.pair)
+        (self.mod / 'aircraft_gui.bank').write_bytes(
+            _build_fev_bank(events=[_evtb(self.guid, self.bus, _g(7)), _evtb(_g(20), _g(19), _g(18))],
+                            waits=[(self.inst, self.wav, self.bus)], wavs=[(self.wav, 0)]))
         ok, report = U.check_mod(self.mod, self.game)
-        self.assertTrue(ok)  # metadata-only is a warning, not an error
-        self.assertIn('aircraft_gui.assets.bank', report)
+        self.assertFalse(ok)
+        self.assertIn('event identity unverified', report)
 
 
 if __name__ == '__main__':

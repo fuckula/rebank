@@ -67,7 +67,7 @@ rebank --version
 
 ### A. Generate an editable `.fspro` from a mod bank (with vanilla backfill)
 
-Many War Thunder sound mods leave untouched events empty inside their custom `.bank`. Passing `--game` pulls those missing or empty events (including nested parameter sheets) straight from your game install so the rebuilt bank stays complete.
+Many War Thunder sound mods leave untouched events empty inside their custom `.bank`. Passing `--game` can recover audio for missing or empty events, including supported nested instruments and parameter sheets. It does not recreate the original authoring project.
 
 ```sh
 # bash
@@ -85,7 +85,9 @@ rebank "RWSM\aircraft_gui.bank" `
   --rename-dir "fsb_0_wavs" --apply
 ```
 
-ReBank automatically looks for `masterbank.strings.bank` next to the input bank (override with `-s`), detects split `<name>.assets.bank` files, or accepts pre-decoded WAV folders via `--rename-dir` (repeat `--rename-dir` per FSB chunk `[0]`, `[1]`, …). Without `--rename-dir`, `--fspro` decodes embedded `FSB5` samples directly when `rebank[decode]` is available.
+ReBank automatically looks for `masterbank.strings.bank` next to the input bank (override with `-s`). Pass the audio half of a split bank with `-a` or use `--rename-dir` once per FSB in order. Without supplied audio, `--fspro` can decode supported embedded samples if `rebank[decode]` is installed. Filenames distinguish the source bank, FSB number and sample index.
+
+Choose a new output directory for each project. ReBank refuses to overlay an existing `fspro/`, and leaves it untouched. By default, unresolved names or audio reported by the parser fail the project export. `--allow-partial-fspro` explicitly permits an inspectable subset with `REBANK-PARTIAL.txt`; it still fails if there is no event with recoverable audio. A partial project is not a game-ready mod.
 
 ### B. Unwrap a split vanilla bank (`X.bank` + `X.assets.bank`)
 
@@ -101,7 +103,7 @@ Open `aircraft_gui_project/fspro/aircraft_gui.fspro` in **FMOD Studio 2.02**, ed
 
 ### C. Validate a built mod folder before shipping
 
-War Thunder disables the **entire** mod silently if a single required bank is missing:
+`check` compares supported event names and bank membership. It checks both halves of a replacement split bank whether or not you pass `--studio-blk`. When supplied, the BLK adds checks for the required bank filenames. Missing halves, unresolved waveform references or a pair with too little evidence are nonzero. A successful check is not proof of bank origin or in-game playback:
 
 ```sh
 rebank check "$WT/sound/mod/my_mod" \
@@ -115,7 +117,7 @@ rebank check "$WT/sound/mod/my_mod" \
 rebank init my-mod --game "$WT/sound"
 ```
 
-Clones [`fmod_studio_warthunder_for_modders`](https://github.com/GaijinEntertainment/fmod_studio_warthunder_for_modders) (`2.02.22`) alongside a ready-to-validate `mod/sound` directory.
+Clones [`fmod_studio_warthunder_for_modders`](https://github.com/GaijinEntertainment/fmod_studio_warthunder_for_modders) alongside a `mod/sound` directory. See the [official authoring workflow and reconstruction limits](#compiled-banks-vs-authoring-projects) below.
 
 ### E. Generate or update the game events catalog
 
@@ -145,6 +147,7 @@ rebank BANK.bank [options]
   --rename-dir DIR         folder of sound_N.wav|ogg (repeat per FSB: [0], [1], ...)
   --fsb-dir DIR            dump raw embedded .fsb chunks
   --fspro                  generate FMOD Studio 2.02 project (<out>/fspro/<bank>.fspro)
+  --allow-partial-fspro    export recoverable events only and write an omission report
   --game DIR               backfill missing/empty mod events from vanilla sound/ dir
   --game-wav DIR           pre-extracted vanilla sound_N.wav|ogg folders (skip decode)
   --diff DIR               compare events against vanilla sound/ dir
@@ -161,18 +164,22 @@ Subcommands:
 <out>/
 ├── <bank>_samples.csv         # (fsb, sample_index, waveform_guid, events)
 ├── <bank>_names.json          # "0_12" -> ["event:/..."]
-├── _audio/                    # decoded bank FSB samples (when --fspro decodes directly)
-├── _game_audio/               # decoded vanilla samples (when --game is used)
-├── _from_vanilla/             # wavs copied for backfilled vanilla events
 ├── _unmatched/                # samples without a named event in strings.bank
 ├── <event/folder/...>.wav     # renamed sample tree (created with --rename-dir --apply)
 └── fspro/
     ├── <bank>.fspro           # open in FMOD Studio 2.02
+    ├── REBANK-PARTIAL.txt      # omissions, present only for a partial project
     ├── Assets/                # audio assets mapped to event folders
     └── Metadata/              # Event, AudioFile, ParameterPreset, Bank XMLs
 ```
 
 </details>
+
+### Compiled banks vs authoring projects
+
+The [official Gaijin project](https://github.com/GaijinEntertainment/fmod_studio_warthunder_for_modders/blob/456e00183396618e7d481491b932091bcf2590f8/Readme.md) recommends **FMOD Studio 2.02.26** as of its 27 November 2026 update; that release note lists the game runtime as **2.02.22**. Start from that reference project for an actual mod. Keep the event names, folder structure and mixer bus layout. Use audio you have permission to use and follow the [contribution agreement](https://live.warthunder.com/contribution_agreement/?lang=en). Author in Studio, build the banks there, then follow the [official Wiki's sound-mod installation steps](https://wiki.warthunder.com/cdk/creation_sound). Do not replace the stock banks.
+
+Per the [FMOD Studio API guide](https://www.fmod.com/docs/api/studio-guide.html), a split `.bank` carries metadata, its `.assets.bank` carries sample data, the master bank carries the global mixer, and `.strings.bank` resolves paths and GUIDs. ReBank reconstructs an editable approximation from supported event and audio references. It cannot recover original sample names or uncompressed source audio, or guarantee the original mixer, effects, automation, routing or authoring layout. An XML export is not a Studio build, and a Studio build is not an in-game compatibility test.
 
 ---
 
